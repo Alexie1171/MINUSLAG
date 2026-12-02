@@ -14,5 +14,13 @@ commands.allow = [
     "optimize_system",
     "revert_system",
     "apply_registry_optimizations",
+    "restore_registry_optimizations",
+    "get_optimization_statuses",
+    "apply_single_optimization",
+    "benchmark_valorant_regions",
+    "get_network_diagnostics",
+    "trace_mumbai_route",
+    "get_tunnel_status",
+    "toggle_warp_tunnel",
     "run_game_executable"
 ]

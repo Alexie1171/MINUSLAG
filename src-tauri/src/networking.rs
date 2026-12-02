@@ -19,7 +19,10 @@ use surge_ping::{Client, Config, PingIdentifier, PingSequence};
 fn log_debug(msg: &str) {
     use std::fs::OpenOptions;
     use std::io::Write;
-    let path = "debug_log.txt";
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    let dir = std::path::Path::new(&base).join("MinusLag");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("debug_log.txt");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "[{:?}] {}", std::time::SystemTime::now(), msg);
     }
@@ -59,6 +62,10 @@ pub struct NetworkingState {
     pub detected_server_ip: Arc<RwLock<Option<String>>>,
     /// Last measured RTT to the active game server
     pub current_ping: Arc<AtomicUsize>,
+    /// Rolling average RTT to the active game server
+    pub avg_ping: Arc<AtomicUsize>,
+    /// Percentage of recent probes under 30ms (0-100)
+    pub under_30ms_pct: Arc<AtomicUsize>,
 }
 
 impl NetworkingState {
@@ -77,6 +84,8 @@ impl NetworkingState {
             game_server_ips: Arc::new(RwLock::new(Vec::new())),
             detected_server_ip: Arc::new(RwLock::new(None)),
             current_ping: Arc::new(AtomicUsize::new(0)),
+            avg_ping: Arc::new(AtomicUsize::new(0)),
+            under_30ms_pct: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -103,6 +112,8 @@ impl NetworkingState {
         packet_loss_pct.store(0, Ordering::SeqCst);
         jitter_ms.store(0, Ordering::SeqCst);
         self.current_ping.store(0, Ordering::SeqCst);
+        self.avg_ping.store(0, Ordering::SeqCst);
+        self.under_30ms_pct.store(0, Ordering::SeqCst);
         if let Ok(mut detected_ip) = self.detected_server_ip.write() {
             *detected_ip = None;
         }
@@ -262,6 +273,8 @@ impl NetworkingState {
         let game_server_ips = game_server_ips.clone();
         let detected_server_ip_rq = self.detected_server_ip.clone();
         let current_ping_rq = self.current_ping.clone();
+        let avg_ping_rq = self.avg_ping.clone();
+        let under_30ms_rq = self.under_30ms_pct.clone();
 
         thread::spawn(move || {
             // Create a single-threaded Tokio runtime for async pinging
@@ -312,7 +325,7 @@ impl NetworkingState {
 
                     // If we have no target, don't record loss. Just wait.
                     if target_ip.is_none() {
-                         thread::sleep(Duration::from_secs(1));
+                         tokio::time::sleep(Duration::from_secs(1)).await;
                          continue;
                     }
 
@@ -332,12 +345,20 @@ impl NetworkingState {
                         let loss_pct = (lost * 100) / samples.len();
                         packet_loss_pct_rq.store(loss_pct, Ordering::Relaxed);
 
-                        // Jitter = max RTT - min RTT among successful pings
+                        // Under-30ms stability percentage
+                        let under_30 = samples.iter().filter(|s| matches!(s, Some(ms) if *ms < 30)).count();
+                        under_30ms_rq.store((under_30 * 100) / samples.len(), Ordering::Relaxed);
+
+                        // Average ping & RFC-3550 consecutive jitter
                         let rtts: Vec<u64> = samples.iter().filter_map(|s| *s).collect();
+                        if !rtts.is_empty() {
+                            let avg = rtts.iter().sum::<u64>() / rtts.len() as u64;
+                            avg_ping_rq.store(avg as usize, Ordering::Relaxed);
+                        }
                         if rtts.len() >= 2 {
-                            let min_rtt = *rtts.iter().min().unwrap();
-                            let max_rtt = *rtts.iter().max().unwrap();
-                            jitter_ms_rq.store((max_rtt - min_rtt) as usize, Ordering::Relaxed);
+                            let diff_sum: u64 = rtts.windows(2).map(|w| w[1].abs_diff(w[0])).sum();
+                            let jitter = diff_sum / (rtts.len() - 1) as u64;
+                            jitter_ms_rq.store(jitter as usize, Ordering::Relaxed);
                         }
                     }
 
@@ -357,6 +378,8 @@ impl NetworkingState {
         let multipath_count_stats = multipath_count.clone();
         let detected_server_ip_stats = self.detected_server_ip.clone();
         let current_ping_stats = self.current_ping.clone();
+        let avg_ping_stats = self.avg_ping.clone();
+        let under_30ms_stats = self.under_30ms_pct.clone();
 
         thread::spawn(move || {
             while is_running_stats.load(Ordering::SeqCst) {
@@ -377,6 +400,8 @@ impl NetworkingState {
                         "multipath_count": multipath_count_stats.load(Ordering::Relaxed),
                         "detected_server_ip": detected_ip,
                         "current_ping": current_ping_stats.load(Ordering::Relaxed),
+                        "avg_ping": avg_ping_stats.load(Ordering::Relaxed),
+                        "under_30ms_pct": under_30ms_stats.load(Ordering::Relaxed),
                     })
                 };
                 let _ = app_stats.emit("network-stats", stats);
@@ -414,9 +439,16 @@ impl NetworkingState {
                 if port_clauses.is_empty() {
                     // Fallback to a safe but active filter if game has no ports defined
                     format!("outbound and (udp or tcp) and {}", vpn_exclusion)
+                } else if auto_detect.load(Ordering::Relaxed) {
+                    // Include ephemeral UDP ports (>1024) when PID-based dynamic port detection is active
+                    // so Thread 4 can inspect `dynamic_ports` even if the game uses ports outside static ranges.
+                    let ports_combined = port_clauses.join(" or ");
+                    format!(
+                        "outbound and ((udp and dst.Port >= 1024 and dst.Port <= 65535) or ({})) and {}",
+                        ports_combined, vpn_exclusion
+                    )
                 } else {
                     let ports_combined = port_clauses.join(" or ");
-                    // We widen the filter slightly to catch dynamic handshake ports
                     format!("outbound and (udp or tcp) and ({}) and {}", ports_combined, vpn_exclusion)
                 }
             } else {
@@ -479,7 +511,7 @@ impl NetworkingState {
 
                                         // 2. Check dynamic ports discovered from PIDs
                                         let is_dynamic = if let Ok(ports) = dynamic_ports.read() {
-                                            ports.contains(&src_port)
+                                            ports.contains(&src_port) || ports.contains(&dst_port)
                                         } else {
                                             false
                                         };
@@ -559,17 +591,99 @@ impl NetworkingState {
     }
 }
 
-/// Async ICMP ping to `addr` with a 1-second timeout.
-async fn ping_once_async(client: &Client, addr: IpAddr, id: u16, seq: u16) -> Option<u64> {
+/// Async ICMP ping to `addr` with a 1-second timeout and TCP:443 RTT fallback.
+pub async fn ping_once_async(client: &Client, addr: IpAddr, id: u16, seq: u16) -> Option<u64> {
     let mut pinger = client.pinger(addr, PingIdentifier(id)).await;
     pinger.timeout(Duration::from_secs(1));
-    match pinger.ping(PingSequence(seq), &[0; 8]).await {
-        Ok((_, duration)) => {
-            Some(duration.as_millis() as u64)
-        },
-        Err(_) => {
-            None
-        },
+    if let Ok((_, duration)) = pinger.ping(PingSequence(seq), &[0; 8]).await {
+        return Some(duration.as_millis() as u64);
+    }
+
+    // Fallback to TCP handshake RTT on port 443 when ICMP is blocked
+    let sock_addr = std::net::SocketAddr::new(addr, 443);
+    let start = std::time::Instant::now();
+    match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(sock_addr)).await {
+        Ok(Ok(_)) => Some(start.elapsed().as_millis() as u64),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BandwidthHogInfo {
+    pub name: String,
+    pub category: String,
+    pub pid: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NetworkDiagnostics {
+    pub connection_type: String,
+    pub is_wifi: bool,
+    pub bandwidth_hogs: Vec<BandwidthHogInfo>,
+}
+
+#[tauri::command]
+pub fn get_network_diagnostics() -> NetworkDiagnostics {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    // 1. Detect Wi-Fi vs Ethernet via netsh wlan show interfaces
+    let mut is_wifi = false;
+    let mut connection_type = "Ethernet / Wired".to_string();
+
+    if let Ok(output) = Command::new("netsh")
+        .args(["wlan", "show", "interfaces"])
+        .creation_flags(0x08000000)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        if stdout.contains("state") && stdout.contains("connected") {
+            is_wifi = true;
+            connection_type = "Wi-Fi (Wireless)".to_string();
+        }
+    }
+
+    // 2. Scan running processes for common background bandwidth hogs
+    let known_hogs: &[(&str, &str)] = &[
+        ("onedrive", "Cloud Sync"),
+        ("dropbox", "Cloud Sync"),
+        ("googledrivefs", "Cloud Sync"),
+        ("steam", "Game Launcher / Updates"),
+        ("steamwebhelper", "Game Launcher / Updates"),
+        ("epicgameslauncher", "Game Launcher / Updates"),
+        ("battle.net", "Game Launcher / Updates"),
+        ("qbittorrent", "P2P / Torrent"),
+        ("utorrent", "P2P / Torrent"),
+        ("usoclient", "Windows Update"),
+        ("chrome", "Web Browser"),
+        ("msedge", "Web Browser"),
+        ("firefox", "Web Browser"),
+    ];
+
+    let mut sys = System::new_all();
+    sys.refresh_processes();
+
+    let mut hogs = Vec::new();
+    let mut seen_names = HashSet::new();
+    for (pid, proc_info) in sys.processes() {
+        let raw_name = proc_info.name().to_string();
+        let lower = raw_name.to_lowercase();
+        for (needle, cat) in known_hogs {
+            if lower.contains(needle) && seen_names.insert(lower.clone()) {
+                hogs.push(BandwidthHogInfo {
+                    name: raw_name,
+                    category: (*cat).to_string(),
+                    pid: pid.as_u32(),
+                });
+                break;
+            }
+        }
+    }
+
+    NetworkDiagnostics {
+        connection_type,
+        is_wifi,
+        bandwidth_hogs: hogs,
     }
 }
 

@@ -22,6 +22,44 @@ interface NetworkStats {
   multipath_count: number;
   detected_server_ip?: string | null;
   current_ping: number;
+  avg_ping?: number;
+  under_30ms_pct?: number;
+}
+
+interface BandwidthHogInfo {
+  name: string;
+  category: string;
+  pid: number;
+}
+
+interface NetworkDiagnostics {
+  connection_type: string;
+  is_wifi: boolean;
+  bandwidth_hogs: BandwidthHogInfo[];
+}
+
+interface OptimizationStatus {
+  id: string;
+  title: string;
+  description: string;
+  is_applied: boolean;
+  status_text: string;
+}
+
+interface RegionRouteResult {
+  name: string;
+  city: string;
+  host: string;
+  avg_ms: number;
+  jitter_ms: number;
+  reachable: boolean;
+}
+
+interface TunnelStatus {
+  warp_installed: boolean;
+  warp_connected: boolean;
+  warp_status_text: string;
+  wireguard_active: boolean;
 }
 
 function App() {
@@ -38,9 +76,21 @@ function App() {
   });
   const [stats, setStats] = useState<NetworkStats>({
     tcp_packets: 0, udp_packets: 0, is_game_detected: false,
-    packet_loss_pct: 0, jitter_ms: 0, multipath_count: 1, current_ping: 0
+    packet_loss_pct: 0, jitter_ms: 0, multipath_count: 1, current_ping: 0,
+    avg_ping: 0, under_30ms_pct: 0
   });
   const [optResult, setOptResult] = useState<OptimizationResult | null>(null);
+  const [diagnostics, setDiagnostics] = useState<NetworkDiagnostics | null>(null);
+  const [pingHistory, setPingHistory] = useState<number[]>([]);
+  const [routeResults, setRouteResults] = useState<RegionRouteResult[]>([]);
+  const [isScanningRoutes, setIsScanningRoutes] = useState(false);
+  const [routeSummary, setRouteSummary] = useState("Click 'Find Best (<30ms) Server' to scan all 13 Valorant PoP regions.");
+  const [optimizations, setOptimizations] = useState<OptimizationStatus[]>([]);
+  const [tweakMessage, setTweakMessage] = useState("");
+  const [traceOutput, setTraceOutput] = useState("");
+  const [isTracing, setIsTracing] = useState(false);
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
 
   const [customPaths, setCustomPaths] = useState<Record<string, string>>(() => {
     const saved = localStorage.getItem('customGamePaths');
@@ -95,11 +145,11 @@ function App() {
   const GAMES = [
     {
       id: 'valorant', name: 'Valorant', icon: 'V', color: '#fa4454',
-      ports: '7000-8000 (Dynamic)',
+      ports: '7000-8500 (Dynamic)',
       executables: ['valorant.exe', 'valorant-win64-shipping.exe', 'riotclientservices.exe'],
       tcp_ports: [2099, 5222, 5223],
       udp_ports: [7000, 7100, 7200, 7300, 7400, 7500, 7600, 7700, 7800, 7900], 
-      udp_ranges: [[7000, 8000]], 
+      udp_ranges: [[7000, 8500]], 
       test_ip: '103.28.54.1',
       executable_path: 'C:\\Riot Games\\Riot Client\\RiotClientServices.exe',
       launch_args: '--launch-product=valorant --launch-patchline=live',
@@ -183,11 +233,11 @@ function App() {
   ];
 
   const REGIONS = [
-    { id: 'na', name: 'North America', ip: '8.8.8.8' },
-    { id: 'eu', name: 'Europe', ip: '1.1.1.1' },
-    { id: 'singapore', name: 'Asia (Singapore)', ip: '103.28.54.1' },
     { id: 'india', name: 'India (Mumbai)', ip: '103.28.54.162' },
+    { id: 'singapore', name: 'Asia (Singapore)', ip: '103.28.54.1' },
     { id: 'japan', name: 'Asia (Japan)', ip: '1.1.1.1' },
+    { id: 'eu', name: 'Europe', ip: '1.1.1.1' },
+    { id: 'na', name: 'North America', ip: '8.8.8.8' },
     { id: 'brazil', name: 'South America', ip: '8.8.8.8' }
   ];
 
@@ -310,6 +360,9 @@ function App() {
         if (event.payload.is_game_detected && event.payload.detected_server_ip) {
            setPing(event.payload.current_ping);
         }
+        if (event.payload.current_ping > 0) {
+          setPingHistory(prev => [...prev.slice(-59), event.payload.current_ping]);
+        }
       });
     };
     setupListener();
@@ -322,8 +375,136 @@ function App() {
       }
     };
     checkAutostart();
+    refreshDiagnostics();
+    refreshOptimizations();
+    refreshTunnelStatus();
     return () => { if (unlisten) unlisten(); };
   }, []);
+
+  const refreshTunnelStatus = async () => {
+    try {
+      const ts = await invoke<TunnelStatus>("get_tunnel_status");
+      setTunnelStatus(ts);
+    } catch (e) {
+      console.error("Failed to fetch tunnel status:", e);
+    }
+  };
+
+  const handleToggleWarp = async () => {
+    if (!tunnelStatus?.warp_installed) {
+      openUrl("https://1.1.1.1/").catch(() => window.open("https://1.1.1.1/", "_blank"));
+      return;
+    }
+    setTunnelBusy(true);
+    try {
+      const nextConnect = !tunnelStatus.warp_connected;
+      const msg = await invoke<string>("toggle_warp_tunnel", { connect: nextConnect });
+      setRouteSummary(msg);
+      await refreshTunnelStatus();
+    } catch (e) {
+      setRouteSummary("WARP error: " + e);
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const refreshDiagnostics = async () => {
+    try {
+      const diag = await invoke<NetworkDiagnostics>("get_network_diagnostics");
+      setDiagnostics(diag);
+    } catch (e) {
+      console.error("Failed to fetch diagnostics:", e);
+    }
+  };
+
+  const refreshOptimizations = async () => {
+    try {
+      const list = await invoke<OptimizationStatus[]>("get_optimization_statuses");
+      setOptimizations(list);
+    } catch (e) {
+      console.error("Failed to fetch optimization statuses:", e);
+    }
+  };
+
+  const handleFindBestRoute = async () => {
+    setIsScanningRoutes(true);
+    setRouteSummary("Scanning all 13 Valorant PoP regions (3 probes each)...");
+    try {
+      const results = await invoke<RegionRouteResult[]>("benchmark_valorant_regions");
+      setRouteResults(results);
+      const reachable = results.filter(r => r.reachable);
+      if (reachable.length === 0) {
+        setRouteSummary("No regions reachable. Check your internet connection.");
+      } else {
+        const best = reachable[0];
+        const under30 = reachable.filter(r => r.avg_ms < 30).length;
+        // Auto-select matching region in dropdown (e.g. India (Mumbai))
+        const lower = best.name.toLowerCase();
+        const mappedId = lower.includes('mumbai') ? 'india'
+          : lower.includes('singapore') || lower.includes('hong kong') || lower.includes('sydney') ? 'singapore'
+          : lower.includes('tokyo') ? 'japan'
+          : lower.includes('eu') || lower.includes('bahrain') ? 'eu'
+          : lower.includes('brazil') || lower.includes('sao paulo') ? 'brazil'
+          : 'na';
+        const matchedRegion = REGIONS.find(r => r.id === mappedId);
+        if (matchedRegion) {
+          setSelectedRegion(matchedRegion);
+        }
+        setRouteSummary(
+          best.avg_ms < 30
+            ? `Best: ${best.name} (${best.avg_ms} ms, jitter ${best.jitter_ms} ms) — ${under30} region(s) <30ms`
+            : `Best: ${best.name} (${best.avg_ms} ms, jitter ${best.jitter_ms} ms) — None <30ms from current ISP`
+        );
+      }
+    } catch (e) {
+      setRouteSummary("Route scan failed: " + e);
+    } finally {
+      setIsScanningRoutes(false);
+    }
+  };
+
+  const handleTraceMumbai = async () => {
+    setIsTracing(true);
+    setTraceOutput("Tracing hops from your IP to Mumbai Riot PoP (103.28.54.1)...\nNote: If Asianet hops detour through Chennai/Singapore (>35ms), a local app cannot override ISP BGP routing — use Cloudflare WARP or a Mumbai WireGuard relay to tunnel directly.");
+    try {
+      const res = await invoke<string>("trace_mumbai_route", { targetIp: "103.28.54.1" });
+      setTraceOutput(res);
+    } catch (e) {
+      setTraceOutput("Traceroute failed: " + e);
+    } finally {
+      setIsTracing(false);
+    }
+  };
+
+  const handleApplySingleTweak = async (id: string) => {
+    try {
+      const msg = await invoke<string>("apply_single_optimization", { id });
+      setTweakMessage(msg);
+      await refreshOptimizations();
+    } catch (e) {
+      setTweakMessage("Error: " + e);
+    }
+  };
+
+  const handleApplyAllTweaks = async () => {
+    try {
+      const msg = await invoke<string>("apply_registry_optimizations");
+      setTweakMessage(msg);
+      await refreshOptimizations();
+    } catch (e) {
+      setTweakMessage("Error: " + e);
+    }
+  };
+
+  const handleRestoreDefaults = async () => {
+    try {
+      const msg = await invoke<string>("restore_registry_optimizations");
+      setTweakMessage(msg);
+      await refreshOptimizations();
+    } catch (e) {
+      setTweakMessage("Error: " + e);
+    }
+  };
 
   // Auto-update logic
   useEffect(() => {
@@ -416,6 +597,8 @@ function App() {
       } else {
         await invoke("start_optimization");
         setIsOptimizing(true);
+        handleFindBestRoute();
+        refreshDiagnostics();
         if (autoOptimize) runOptimization();
         if (autoLaunch) launchGame();
       }
@@ -485,6 +668,7 @@ function App() {
       <aside className="sidebar">
         <div className={`sidebar-icon ${currentView === 'dashboard' ? 'active' : ''}`} onClick={() => setCurrentView('dashboard')} title="Dashboard">🏠</div>
         <div className={`sidebar-icon ${currentView === 'games' ? 'active' : ''}`} onClick={() => setCurrentView('games')} title="Game Selection">🎮</div>
+        <div className={`sidebar-icon ${currentView === 'tweaks' ? 'active' : ''}`} onClick={() => { setCurrentView('tweaks'); refreshOptimizations(); }} title="Windows Network Tweaks">⚡</div>
         <div className={`sidebar-icon ${currentView === 'settings' ? 'active' : ''}`} onClick={() => setCurrentView('settings')} title="Settings">⚙️</div>
         <div className="sidebar-icon donate-btn" onClick={() => openUrl(DONATION_LINK).catch(() => window.open(DONATION_LINK, '_blank'))} title="Support the Developer ❤️" style={{ marginTop: '1rem', color: '#f43f5e', background: 'rgba(244, 63, 94, 0.05)' }}>💖</div>
         <div className="sidebar-footer"><div className="sidebar-icon">🔑</div></div>
@@ -492,8 +676,8 @@ function App() {
 
       <main className="main-content">
         <header>
-          <div style={{ position: 'absolute', top: '10px', left: '10px', fontSize: '0.6rem', color: 'var(--text-dim)', pointerEvents: 'none' }}>v1.0.3</div>
-          <div className="logo-text">MINUS LAG <span style={{ fontSize: '0.6rem', opacity: 0.6, verticalAlign: 'super' }}>v1.0.3</span></div>
+          <div style={{ position: 'absolute', top: '10px', left: '10px', fontSize: '0.6rem', color: 'var(--text-dim)', pointerEvents: 'none' }}>v1.0.4</div>
+          <div className="logo-text">MINUS LAG <span style={{ fontSize: '0.6rem', opacity: 0.6, verticalAlign: 'super' }}>v1.0.4</span></div>
           <div className="status-badge">
             <div className="status-dot" style={{ background: isOptimizing ? '#10b981' : '#f43f5e' }}></div>
             {isOptimizing ? 'Optimization Active' : 'System Ready'}
@@ -514,6 +698,8 @@ function App() {
                   <div className="stats-row" style={{ marginTop: '0.5rem' }}>
                     <div className="stat-pill"><span className="stat-label">Packet Loss</span><span className="stat-value" style={{ color: lossColor(stats.packet_loss_pct) }}>{stats.packet_loss_pct}%</span></div>
                     <div className="stat-pill"><span className="stat-label">Jitter</span><span className="stat-value" style={{ color: jitterColor(stats.jitter_ms) }}>{stats.jitter_ms}ms</span></div>
+                    <div className="stat-pill"><span className="stat-label">Avg Ping</span><span className="stat-value">{stats.avg_ping || '--'}ms</span></div>
+                    <div className="stat-pill"><span className="stat-label">&lt;30ms</span><span className="stat-value" style={{ color: (stats.under_30ms_pct ?? 0) >= 90 ? '#10b981' : '#f59e0b' }}>{stats.under_30ms_pct ?? 0}%</span></div>
                   </div>
                 )}
                 {isOptimizing && stats.detected_server_ip && (
@@ -584,7 +770,89 @@ function App() {
               </section>
             </div>
 
-            <section className="card" style={{ flex: 1, marginTop: '2rem' }}>
+            <section className="card" style={{ marginTop: '1.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.8rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>Real-Time Latency Graph &amp; Best Route Finder</h3>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>{routeSummary}</div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                  <button className="btn-primary" style={{ marginTop: 0, padding: '0.5rem 1rem', fontSize: '0.8rem' }} onClick={handleFindBestRoute} disabled={isScanningRoutes}>
+                    {isScanningRoutes ? 'Scanning...' : 'Find Best (<30ms) Server'}
+                  </button>
+                  <button className="btn-secondary" style={{ padding: '0.5rem 1rem', fontSize: '0.8rem' }} onClick={handleTraceMumbai} disabled={isTracing}>
+                    {isTracing ? 'Tracing...' : 'Trace Mumbai Route'}
+                  </button>
+                  <button className="btn-secondary" style={{ padding: '0.5rem 1rem', fontSize: '0.8rem', borderColor: tunnelStatus?.warp_connected || tunnelStatus?.wireguard_active ? '#10b981' : undefined, color: tunnelStatus?.warp_connected || tunnelStatus?.wireguard_active ? '#10b981' : undefined }} onClick={handleToggleWarp} disabled={tunnelBusy}>
+                    {!tunnelStatus?.warp_installed
+                      ? (tunnelStatus?.wireguard_active ? 'WireGuard Active' : 'Get WARP Route')
+                      : tunnelBusy
+                        ? 'Switching WARP...'
+                        : tunnelStatus.warp_connected
+                          ? 'Disconnect WARP'
+                          : 'Connect WARP Route'}
+                  </button>
+                  <button className="btn-secondary" style={{ padding: '0.5rem 1rem', fontSize: '0.8rem' }} onClick={() => { setCurrentView('tweaks'); refreshOptimizations(); }}>
+                    Network Tweaks ⚡
+                  </button>
+                </div>
+              </div>
+
+              {/* 60-probe SVG Latency Graph with 30ms dashed threshold */}
+              <div style={{ background: 'rgba(0,0,0,0.25)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.6rem', height: '140px', position: 'relative' }}>
+                <svg viewBox="0 0 600 120" preserveAspectRatio="none" style={{ width: '100%', height: '100%' }}>
+                  {(() => {
+                    const maxScale = Math.max(60, ...pingHistory, 60) * 1.15;
+                    const y30 = 115 - (30 / maxScale) * 105;
+                    const pts = pingHistory.map((val, idx) => {
+                      const x = (idx / Math.max(1, 59)) * 590 + 5;
+                      const y = 115 - Math.min(1, val / maxScale) * 105;
+                      return { x, y, val };
+                    });
+                    const polylinePoints = pts.map(p => `${p.x},${p.y}`).join(' ');
+                    return (
+                      <>
+                        <line x1="0" y1={y30} x2="600" y2={y30} stroke="#10b981" strokeWidth="1" strokeDasharray="5,4" opacity="0.75" />
+                        <text x="6" y={Math.max(12, y30 - 4)} fill="#10b981" fontSize="10">30ms target</text>
+                        {pts.length >= 2 && (
+                          <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={polylinePoints} />
+                        )}
+                        {pts.map((p, i) => (
+                          <circle key={i} cx={p.x} cy={p.y} r="3" fill={p.val <= 30 ? '#10b981' : p.val <= 55 ? '#f59e0b' : '#f43f5e'} />
+                        ))}
+                      </>
+                    );
+                  })()}
+                </svg>
+              </div>
+
+              {routeResults.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '0.6rem', marginTop: '0.8rem' }}>
+                  {routeResults.slice(0, 8).map((r) => (
+                    <div key={r.name} style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--glass-border)', borderRadius: '6px', padding: '0.5rem 0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{r.name}</div>
+                        <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)' }}>{r.city}</div>
+                      </div>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: '0.85rem', fontWeight: 700, color: !r.reachable ? '#f43f5e' : r.avg_ms < 30 ? '#10b981' : r.avg_ms <= 55 ? '#f59e0b' : '#f43f5e' }}>
+                          {r.reachable ? `${r.avg_ms} ms` : 'Timeout'}
+                        </div>
+                        {r.reachable && <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)' }}>Jitter {r.jitter_ms}ms</div>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {traceOutput && (
+                <pre style={{ marginTop: '0.8rem', padding: '0.75rem', background: 'rgba(0,0,0,0.35)', border: '1px solid var(--glass-border)', borderRadius: '8px', fontSize: '0.72rem', color: '#cbd5e1', overflowX: 'auto', whiteSpace: 'pre-wrap', lineHeight: 1.4 }}>
+                  {traceOutput}
+                </pre>
+              )}
+            </section>
+
+            <section className="card" style={{ flex: 1, marginTop: '1.5rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem' }}>
                   <h3 style={{ margin: 0 }}>Game Booster</h3>
@@ -607,6 +875,23 @@ function App() {
                   </div>
                 </div>
               </div>
+
+              {diagnostics && (
+                <div style={{ marginTop: '1rem', padding: '0.8rem 1rem', background: 'rgba(255,255,255,0.02)', borderRadius: '8px', border: '1px solid var(--glass-border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                      Connection: <span style={{ color: diagnostics.is_wifi ? '#f59e0b' : '#10b981' }}>{diagnostics.connection_type}</span>
+                      {diagnostics.is_wifi && <span style={{ fontSize: '0.7rem', color: '#f59e0b', marginLeft: '0.5rem' }}>(Ethernet recommended for &lt;30ms stability)</span>}
+                    </div>
+                    <button className="btn-secondary" style={{ fontSize: '0.7rem', padding: '0.25rem 0.6rem' }} onClick={refreshDiagnostics}>Scan Hogs</button>
+                  </div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
+                    {diagnostics.bandwidth_hogs.length === 0
+                      ? 'No common background bandwidth hogs detected.'
+                      : `Background apps (${diagnostics.bandwidth_hogs.length}): ${diagnostics.bandwidth_hogs.map(h => `${h.name} (${h.category})`).join(', ')}`}
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         )}
@@ -637,6 +922,46 @@ function App() {
           </div>
         )}
 
+        {currentView === 'tweaks' && (
+          <div className="view-fade-in">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.8rem' }}>
+              <div>
+                <h2 style={{ margin: 0 }}>Windows Network Optimizer</h2>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>All registry, QoS, DNS &amp; power changes are backed up automatically before applying.</div>
+              </div>
+              <div style={{ display: 'flex', gap: '0.6rem' }}>
+                <button className="btn-primary" style={{ marginTop: 0 }} onClick={handleApplyAllTweaks}>Apply All Tweaks</button>
+                <button className="btn-secondary" onClick={handleRestoreDefaults}>Restore Defaults</button>
+              </div>
+            </div>
+
+            {tweakMessage && (
+              <div style={{ marginBottom: '1rem', padding: '0.7rem 1rem', background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.35)', borderRadius: '8px', fontSize: '0.85rem', color: '#10b981' }}>
+                {tweakMessage}
+              </div>
+            )}
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '1rem' }}>
+              {optimizations.map((opt) => (
+                <div key={opt.id} className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem' }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.3rem' }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.95rem' }}>{opt.title}</span>
+                      <span className="tag-pill" style={{ fontSize: '0.65rem', background: opt.is_applied ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255,255,255,0.06)', color: opt.is_applied ? '#10b981' : 'var(--text-dim)' }}>
+                        {opt.status_text}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>{opt.description}</div>
+                  </div>
+                  <button className="btn-secondary" style={{ padding: '0.45rem 0.9rem', fontSize: '0.8rem', flexShrink: 0 }} onClick={() => handleApplySingleTweak(opt.id)}>
+                    Apply
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {currentView === 'settings' && (
           <div className="view-fade-in settings-view">
             <h2 style={{ marginBottom: '1.5rem' }}>System Settings</h2>
@@ -660,6 +985,10 @@ function App() {
               <div className="setting-item">
                 <div><div style={{ fontWeight: 600 }}>Create "No UAC" Shortcut</div><div style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>Create a desktop shortcut that skips the Admin prompt (Requires current Run value to be Admin)</div></div>
                 <button className="btn-secondary" style={{ fontSize: '0.7rem', padding: '0.4rem 0.8rem', background: 'var(--primary-color)' }} onClick={async () => { try { const res = await invoke<string>("create_uac_bypass"); alert(res); } catch (e) { alert("Error: " + e); } }}>Create Shortcut</button>
+              </div>
+              <div className="setting-item">
+                <div><div style={{ fontWeight: 600 }}>Restore Network Defaults</div><div style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>Revert Windows registry, QoS policy, and power plan back to your original backup</div></div>
+                <button className="btn-secondary" style={{ fontSize: '0.7rem', padding: '0.4rem 0.8rem' }} onClick={async () => { try { const res = await invoke<string>("restore_registry_optimizations"); alert(res); } catch (e) { alert("Error: " + e); } }}>Restore Defaults</button>
               </div>
             </section>
           </div>
